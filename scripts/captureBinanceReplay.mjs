@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import WebSocket from 'ws';
+import { WebsocketClient } from 'binance';
 
 const outputArg = process.argv.find((arg) => arg.startsWith('--output='));
 const outputPath = outputArg
@@ -10,7 +10,7 @@ const outputPath = outputArg
 fs.mkdirSync(path.dirname(outputPath), { recursive: true });
 
 const stream = fs.createWriteStream(outputPath, { flags: 'a' });
-const ws = new WebSocket('wss://fstream.binance.com/ws/!forceOrder@arr');
+const ws = new WebsocketClient({ beautify: false });
 
 const toBaseAsset = (symbol) => {
   const quoteAssets = ['USDT', 'BUSD', 'BTC', 'ETH', 'USDC'];
@@ -26,10 +26,9 @@ ws.on('open', () => {
   console.log(`Capturing Binance liquidations to ${outputPath}`);
 });
 
-ws.on('message', (rawMessage) => {
+ws.on('message', (payload) => {
   try {
-    const payload = JSON.parse(rawMessage.toString());
-    const forceOrder = payload.o;
+    const forceOrder = payload?.o;
     if (!forceOrder) {
       return;
     }
@@ -59,18 +58,19 @@ ws.on('message', (rawMessage) => {
   }
 });
 
-ws.on('error', (error) => {
+ws.on('exception', (error) => {
   console.error('Capture websocket error:', error);
 });
 
-ws.on('close', () => {
-  console.log('Capture websocket closed');
-  stream.end();
+ws.on('reconnecting', () => {
+  console.log('Capture websocket reconnecting...');
 });
 
 process.on('SIGINT', () => {
   console.log('\nStopping capture...');
-  ws.close();
+  ws.closeAll(true);
   stream.end();
   process.exit(0);
 });
+
+ws.subscribe('!forceOrder@arr', 'usdm');

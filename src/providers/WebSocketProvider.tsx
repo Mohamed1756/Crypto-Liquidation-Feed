@@ -1,4 +1,5 @@
 import React, { useEffect, useRef } from 'react';
+import { WebsocketClient } from 'binance';
 import { useLiquidationStore } from '../store/liquidationStore';
 import { useClusteringStore } from '../store/clusteringStore';
 import { useConnectionStore } from '../store/connectionStore';
@@ -14,8 +15,8 @@ import {
   tickAnalyticsEpoch,
 } from '../analytics/client';
 
+// Binance is handled by the binance package's WebsocketClient (see connectBinance)
 const ENDPOINTS = {
-  BINANCE: 'wss://fstream.binance.com/ws/!forceOrder@arr',
   BYBIT: 'wss://stream.bybit.com/v5/public/linear',
   OKX: 'wss://ws.okx.com:8443/ws/v5/public',
 };
@@ -81,8 +82,56 @@ export const WebSocketProvider: React.FC<{
     // Track timestamps locally to prevent heavy Zustand re-renders
     const lastMessageTimes = new Map<string, number>();
 
+    // Binance: the package routes !forceOrder@arr to the USD-M /market endpoint
+    // and handles heartbeats and reconnects itself.
+    let binanceClient: WebsocketClient | null = null;
+
+    const connectBinance = () => {
+      if (isDisposed || binanceClient) {
+        return;
+      }
+
+      updateExchange('BINANCE', { status: 'RECONNECTING' });
+
+      const client = new WebsocketClient({ beautify: false });
+      binanceClient = client;
+
+      const markConnected = () => {
+        if (isDisposed) return;
+        lastMessageTimes.set('BINANCE', Date.now());
+        updateExchange('BINANCE', { status: 'CONNECTED', lastMessageAt: Date.now() });
+      };
+
+      client.on('open', markConnected);
+      client.on('reconnected', markConnected);
+      client.on('reconnecting', () => {
+        if (!isDisposed) updateExchange('BINANCE', { status: 'RECONNECTING' });
+      });
+      client.on('close', () => {
+        if (!isDisposed) updateExchange('BINANCE', { status: 'DISCONNECTED' });
+      });
+      client.on('exception', (error) => {
+        console.error('BINANCE WebSocket error:', error);
+      });
+      client.on('message', (data) => {
+        if (isDisposed) return;
+        lastMessageTimes.set('BINANCE', Date.now());
+        const liquidation = normalizeLiquidation('BINANCE', data);
+        if (liquidation) {
+          bufferRef.current.push(liquidation);
+        }
+      });
+
+      client.subscribe('!forceOrder@arr', 'usdm');
+    };
+
     const connect = (exchange: 'BINANCE' | 'BYBIT' | 'OKX') => {
       if (isDisposed) {
+        return;
+      }
+
+      if (exchange === 'BINANCE') {
+        connectBinance();
         return;
       }
 
@@ -195,6 +244,14 @@ export const WebSocketProvider: React.FC<{
       const now = Date.now();
       
       exchanges.forEach(ex => {
+        if (ex === 'BINANCE') {
+          // The client sends its own pings, and liquidations can be quiet for a while
+          if (binanceClient) {
+            updateExchange(ex, { lastMessageAt: lastMessageTimes.get(ex) || 0 });
+          }
+          return;
+        }
+
         const ws = activeConnections.get(ex);
         if (ws && ws.readyState === WebSocket.OPEN) {
           // Send Heartbeats
@@ -226,6 +283,9 @@ export const WebSocketProvider: React.FC<{
         ws.onclose = null;
         ws.close();
       });
+      binanceClient?.removeAllListeners();
+      binanceClient?.closeAll(true);
+      binanceClient = null;
     };
   }, [exchanges, bybitSymbols, updateExchange]);
 
